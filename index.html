@@ -1,0 +1,186 @@
+<!DOCTYPE html>
+<html lang="uz">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Uchrashuv</title>
+<style>
+  body { margin:0; padding:12px; background:#10233f; color:#fff; font-family:sans-serif }
+  button, input { font:inherit; padding:10px; margin:4px; border:0; border-radius:8px }
+  button { background:#ffc857; cursor:pointer }
+  #videos { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:8px }
+  video { width:100%; background:#000; border-radius:10px }
+  #messages { height:180px; overflow-y:auto; background:#183257; padding:8px; border-radius:10px }
+</style>
+</head>
+<body>
+<div id="lobby">
+  <h2>Uchrashuv</h2>
+  <input id="nameInput" placeholder="Ismingiz">
+  <button id="joinBtn">Kirish</button>
+</div>
+<div id="room" hidden>
+  <div id="videos"></div>
+  <button id="micBtn">Mikrofonni o‘chirish</button>
+  <button id="camBtn">Kamerani o‘chirish</button>
+  <button id="screenBtn">Ekran ulashish</button>
+  <button id="linkBtn">Linkni nusxalash</button>
+  <button onclick="location.reload()">Chiqish</button>
+  <div id="messages"></div>
+  <input id="chatInput" placeholder="Xabar yozing">
+  <button id="sendBtn">Yuborish</button>
+</div>
+<p id="status"></p>
+
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<script>
+const $ = id => document.getElementById(id);
+const url = new URL(location.href);
+let roomId = url.searchParams.get('xona');
+if (!roomId) {
+  roomId = 'u-' + Math.random().toString(36).slice(2, 10);
+  url.searchParams.set('xona', roomId);
+  history.replaceState(null, '', url);
+  sessionStorage.setItem('host', roomId);
+}
+const isHost = sessionStorage.getItem('host') === roomId;
+let peer, stream, screenTrack = null, myName;
+const conns = {}, calls = {};
+
+$('joinBtn').onclick = async () => {
+  myName = $('nameInput').value.trim();
+  if (!myName) return;
+  $('joinBtn').disabled = true;
+  try {
+    stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+  } catch {
+    $('joinBtn').disabled = false;
+    return $('status').textContent = 'Kamera va mikrofonga ruxsat bering.';
+  }
+  $('lobby').hidden = true;
+  $('room').hidden = false;
+  addVideo('me', stream, myName, true);
+  peer = isHost ? new Peer(roomId) : new Peer();
+  peer.on('open', () => { if (!isHost) connectTo(roomId); });
+  peer.on('connection', conn => {
+    if (isHost && Object.keys(conns).length >= 5) {
+      conn.on('open', () => { conn.send({ type: 'full' }); setTimeout(() => conn.close(), 500); });
+      return;
+    }
+    setupConn(conn);
+  });
+  peer.on('call', call => {
+    call.answer(outgoing());
+    setupCall(call);
+  });
+  peer.on('error', e => $('status').textContent = 'Xato: ' + e.type);
+};
+
+function outgoing() {
+  return new MediaStream([stream.getAudioTracks()[0], screenTrack || stream.getVideoTracks()[0]]);
+}
+
+function connectTo(id) {
+  setupConn(peer.connect(id));
+  setupCall(peer.call(id, outgoing()));
+}
+
+function setupConn(conn) {
+  conn.on('open', () => {
+    const others = Object.keys(conns);
+    conns[conn.peer] = conn;
+    conn.send({ type: 'hello', name: myName });
+    if (isHost) conn.send({ type: 'peers', ids: others });
+  });
+  conn.on('data', d => {
+    if (d.type === 'hello') { conn.name = d.name; setName(conn.peer, d.name); }
+    if (d.type === 'peers') d.ids.forEach(connectTo);
+    if (d.type === 'chat') addMessage(conn.name, d.text);
+    if (d.type === 'full') { alert('Xona to‘la'); location.reload(); }
+  });
+  conn.on('close', () => {
+    delete conns[conn.peer];
+    delete calls[conn.peer];
+    document.getElementById('box-' + conn.peer)?.remove();
+  });
+}
+
+function setupCall(call) {
+  calls[call.peer] = call;
+  call.on('stream', s => addVideo(call.peer, s, conns[call.peer]?.name || ''));
+}
+
+function addVideo(id, s, name, muted) {
+  let box = document.getElementById('box-' + id);
+  if (!box) {
+    box = document.createElement('div');
+    box.id = 'box-' + id;
+    const v = document.createElement('video');
+    v.autoplay = true;
+    v.playsInline = true;
+    v.muted = !!muted;
+    box.append(v, document.createElement('div'));
+    $('videos').append(box);
+  }
+  box.firstChild.srcObject = s;
+  box.lastChild.textContent = name;
+}
+
+function setName(id, name) {
+  const box = document.getElementById('box-' + id);
+  if (box) box.lastChild.textContent = name;
+}
+
+function toggle(track, btn, word) {
+  track.enabled = !track.enabled;
+  btn.textContent = word + (track.enabled ? ' o‘chirish' : ' yoqish');
+}
+$('micBtn').onclick = () => toggle(stream.getAudioTracks()[0], $('micBtn'), 'Mikrofonni');
+$('camBtn').onclick = () => toggle(stream.getVideoTracks()[0], $('camBtn'), 'Kamerani');
+
+function sendVideo(track) {
+  Object.values(calls).forEach(c =>
+    c.peerConnection.getSenders().find(s => s.track?.kind === 'video')?.replaceTrack(track));
+  addVideo('me', new MediaStream([track]), myName, true);
+}
+
+function stopScreen() {
+  screenTrack.stop();
+  screenTrack = null;
+  sendVideo(stream.getVideoTracks()[0]);
+  $('screenBtn').textContent = 'Ekran ulashish';
+}
+
+$('screenBtn').onclick = async () => {
+  if (screenTrack) return stopScreen();
+  try {
+    const s = await navigator.mediaDevices.getDisplayMedia({ video: true });
+    screenTrack = s.getVideoTracks()[0];
+    screenTrack.onended = stopScreen;
+    sendVideo(screenTrack);
+    $('screenBtn').textContent = 'Ulashishni to‘xtatish';
+  } catch {
+    $('status').textContent = 'Ekran ulashilmadi.';
+  }
+};
+
+$('linkBtn').onclick = () => navigator.clipboard.writeText(location.href)
+  .then(() => $('status').textContent = 'Link nusxalandi.');
+
+function addMessage(name, text) {
+  const p = document.createElement('p');
+  p.textContent = name + ': ' + text;
+  $('messages').append(p);
+  $('messages').scrollTop = $('messages').scrollHeight;
+}
+
+$('sendBtn').onclick = () => {
+  const text = $('chatInput').value.trim();
+  if (!text) return;
+  Object.values(conns).forEach(c => c.send({ type: 'chat', text }));
+  addMessage(myName, text);
+  $('chatInput').value = '';
+};
+</script>
+</body>
+</html>
